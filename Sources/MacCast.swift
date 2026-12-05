@@ -3,12 +3,14 @@ import ScreenCaptureKit
 import CoreMedia
 import CoreGraphics
 import Network
+import VideoToolbox
 
 final class Probe: NSObject, ObservableObject, SCStreamOutput {
     @Published var status = "Idle"
     @Published var devices = [String]()
     private var browser: NWBrowser?
     private var stream: SCStream?
+    private var encoder: VTCompressionSession?
     private let queue = DispatchQueue(label: "maccast.capture")
     func discover() {
         browser?.cancel()
@@ -38,21 +40,56 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
             config.queueDepth = 3
             let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: config, delegate: nil)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            let result = queue.sync { () -> OSStatus in
+                var session: VTCompressionSession?
+                let result = VTCompressionSessionCreate(allocator: nil, width: 1280, height: 720, codecType: kCMVideoCodecType_H264, encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: { ref, _, status, _, sample in
+                    guard status == noErr, let ref = ref, let sample = sample, CMSampleBufferDataIsReady(sample) else { return }
+                    let owner = Unmanaged<Probe>.fromOpaque(ref).takeUnretainedValue()
+                    DispatchQueue.main.async { [weak owner] in
+                        guard let owner = owner, owner.stream != nil else { return }
+                        owner.status = "Hardware H.264 frames received"
+                    }
+                }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &session)
+                guard result == noErr, let session = session else { return result }
+                let properties: [CFString: Any] = [
+                    kVTCompressionPropertyKey_RealTime: true,
+                    kVTCompressionPropertyKey_AllowFrameReordering: false,
+                    kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_Baseline_AutoLevel,
+                    kVTCompressionPropertyKey_AverageBitRate: 4000000,
+                    kVTCompressionPropertyKey_ExpectedFrameRate: 60,
+                    kVTCompressionPropertyKey_MaxKeyFrameInterval: 60
+                ]
+                let configured = VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary)
+                guard configured == noErr else { VTCompressionSessionInvalidate(session); return configured }
+                let prepared = VTCompressionSessionPrepareToEncodeFrames(session)
+                guard prepared == noErr else { VTCompressionSessionInvalidate(session); return prepared }
+                encoder = session
+                return noErr
+            }
+            guard result == noErr else { status = "Encoder setup failed: \(result)"; return }
             stream = s
             try await s.startCapture()
             status = "Capture started; waiting for frames"
-        } catch { stream = nil; status = error.localizedDescription }
+        } catch { stream = nil; clearEncoder(); status = error.localizedDescription }
+    }
+    private func clearEncoder() {
+        queue.sync {
+            if let encoder = encoder { VTCompressionSessionInvalidate(encoder) }
+            encoder = nil
+        }
     }
     @MainActor func stop() async {
         if let s = stream { try? await s.stopCapture() }
         stream = nil
+        clearEncoder()
         status = "Idle"
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid, CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.stream === stream else { return }
-            if self.status != "Receiving frames locally" { self.status = "Receiving frames locally" }
+        guard let encoder = encoder, let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let result = VTCompressionSessionEncodeFrame(encoder, imageBuffer: image, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), duration: .invalid, frameProperties: nil, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        if result != noErr {
+            DispatchQueue.main.async { [weak self] in self?.status = "Encode failed: \(result)" }
         }
     }
 }
