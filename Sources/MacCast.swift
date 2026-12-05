@@ -21,55 +21,62 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
         await stop()
         virtualDisplay = nil
     }
-    private var endpoints: [String: NWEndpoint] = [:]
-    private var connection: NWConnection?
-    func connect() {
-        guard let selected = selected, let endpoint = endpoints[selected] else { return }
-        disconnect()
-        let c = NWConnection(to: endpoint, using: .tcp)
-        connection = c
-        connectionStatus = "Connecting…"
-        connecting = true
-        c.stateUpdateHandler = { [weak self, weak c] state in
-            guard let self = self, let c = c, self.connection === c else { return }
-            switch state {
-            case .ready: self.connecting = false; self.connectionStatus = "Cast port reachable (streaming not implemented)"
-            case .failed(let error): self.connecting = false; self.connectionStatus = error.localizedDescription
-            case .waiting(let error): self.connectionStatus = error.localizedDescription
-            default: break
+    private var addresses: [String: String] = [:]
+    private var generation = UUID()
+    private func cast(_ args: [String], completion: @escaping (Int32, String) -> Void) {
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/go-chromecast")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = executable
+            p.arguments = args
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do {
+                try p.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                DispatchQueue.main.async { completion(p.terminationStatus, String(decoding: data, as: UTF8.self)) }
+            } catch {
+                DispatchQueue.main.async { completion(-1, error.localizedDescription) }
             }
         }
-        c.start(queue: .main)
+    }
+    func connect() {
+        guard let selected = selected, let address = addresses[selected] else { return }
+        disconnect()
+        let token = generation
+        connecting = true
+        connectionStatus = "Checking Cast receiver…"
+        cast(["-a", address, "status"]) { [weak self] code, output in
+            guard let self = self, self.generation == token else { return }
+            self.connecting = false
+            self.connectionStatus = code == 0 ? "Receiver reachable: " + output.trimmingCharacters(in: .whitespacesAndNewlines) : output
+        }
     }
     func disconnect() {
-        connection?.cancel()
-        connection = nil
+        generation = UUID()
         connecting = false
         connectionStatus = "Not connected"
     }
-    private var browser: NWBrowser?
+    func discover() {
+        cast(["ls"]) { [weak self] code, output in
+            guard let self = self else { return }
+            guard code == 0 else { self.connectionStatus = output; return }
+            let regex = try! NSRegularExpression(pattern: #"device_name="([^"]+)" address="([^"]+):8009""#)
+            var found: [String: String] = [:]
+            for match in regex.matches(in: output, range: NSRange(output.startIndex..., in: output)) {
+                guard let n = Range(match.range(at: 1), in: output), let a = Range(match.range(at: 2), in: output) else { continue }
+                found[String(output[n])] = String(output[a])
+            }
+            self.addresses = found
+            self.devices = found.keys.sorted()
+            if self.selected == nil || found[self.selected!] == nil { self.selected = self.devices.first }
+        }
+    }
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
     private let queue = DispatchQueue(label: "maccast.capture")
-    func discover() {
-        browser?.cancel()
-        let b = NWBrowser(for: .bonjour(type: "_googlecast._tcp", domain: "local."), using: .tcp)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            let names = results.compactMap { result -> String? in
-                if case let .service(name, _, _, _) = result.endpoint { return name }
-                return nil
-            }.sorted()
-            DispatchQueue.main.async {
-                self?.devices = names
-                self?.endpoints = Dictionary(results.compactMap { result -> (String, NWEndpoint)? in
-                    if case let .service(name, _, _, _) = result.endpoint { return (name, result.endpoint) }
-                    return nil
-                }, uniquingKeysWith: { first, _ in first })
-            }
-        }
-        b.start(queue: .main)
-        browser = b
-    }
     @MainActor func start() async {
         guard stream == nil else { return }
         status = "Requesting capture"

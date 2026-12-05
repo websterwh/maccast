@@ -5,6 +5,10 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       - name: Compile and package
         run: |
           bash Scripts/build.sh
