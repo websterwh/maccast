@@ -1,5 +1,10 @@
-name: macOS diagnostic build
-on: [push, workflow_dispatch]
+name: macOS build and experimental release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-15
@@ -9,11 +14,25 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Transport tests
+        working-directory: Transport
+        run: go test -race ./...
       - name: Compile and package
         run: |
           bash Scripts/build.sh
+          file dist/MacCast.app/Contents/MacOS/*
           ditto -c -k --keepParent dist/MacCast.app dist/MacCast.zip
+          shasum -a 256 dist/MacCast.zip > dist/MacCast.zip.sha256
+        env:
+          MACCAST_BUILD_NUMBER: ${{ github.run_number }}
       - uses: actions/upload-artifact@v4
         with:
           name: MacCast-arm64
-          path: dist/MacCast.zip
+          path: |
+            dist/MacCast.zip
+            dist/MacCast.zip.sha256
+      - name: Publish experimental build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v0.2.${{ github.run_number }}" dist/MacCast.zip dist/MacCast.zip.sha256 --target "$GITHUB_SHA" --title "MacCast experimental build ${{ github.run_number }}" --prerelease --notes-file RELEASE_NOTES.md
