@@ -10,6 +10,17 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
     @Published var devices = [String]()
     @Published var selected: String?
     @Published var connectionStatus = "Not connected"
+    @Published var virtualDisplay: MCDisplay?
+    @Published var connecting = false
+    func createDisplay() {
+        guard virtualDisplay == nil else { return }
+        virtualDisplay = MCDisplay(width: 1280, height: 720)
+        status = virtualDisplay == nil ? "Virtual display creation failed" : "Virtual display created"
+    }
+    @MainActor func removeDisplay() async {
+        await stop()
+        virtualDisplay = nil
+    }
     private var endpoints: [String: NWEndpoint] = [:]
     private var connection: NWConnection?
     func connect() {
@@ -18,11 +29,12 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
         let c = NWConnection(to: endpoint, using: .tcp)
         connection = c
         connectionStatus = "Connecting…"
+        connecting = true
         c.stateUpdateHandler = { [weak self, weak c] state in
             guard let self = self, let c = c, self.connection === c else { return }
             switch state {
-            case .ready: self.connectionStatus = "Cast port reachable (streaming not implemented)"
-            case .failed(let error): self.connectionStatus = error.localizedDescription
+            case .ready: self.connecting = false; self.connectionStatus = "Cast port reachable (streaming not implemented)"
+            case .failed(let error): self.connecting = false; self.connectionStatus = error.localizedDescription
             case .waiting(let error): self.connectionStatus = error.localizedDescription
             default: break
             }
@@ -32,6 +44,7 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
     func disconnect() {
         connection?.cancel()
         connection = nil
+        connecting = false
         connectionStatus = "Not connected"
     }
     private var browser: NWBrowser?
@@ -62,7 +75,7 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
         status = "Requesting capture"
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+            guard let display = content.displays.first(where: { $0.displayID == (virtualDisplay?.displayID ?? CGMainDisplayID()) }) else {
                 status = "No main display"; return
             }
             let config = SCStreamConfiguration()
@@ -128,7 +141,7 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
 @main struct MacCast: App {
     @StateObject private var probe = Probe()
     var body: some Scene {
-        MenuBarExtra("MacCast", systemImage: "display") {
+        MenuBarExtra("MacCast", systemImage: probe.connecting ? "display.and.arrow.down" : "display") {
             Text("MacCast — diagnostic build")
             Text(probe.status)
             Button("Discover Chromecast devices") { probe.discover() }
@@ -140,6 +153,8 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
             Button("Connect (diagnostic)") { probe.connect() }.disabled(probe.selected == nil)
             Button("Disconnect") { probe.disconnect() }
             Text(probe.connectionStatus)
+            Button("Create virtual display") { probe.createDisplay() }.disabled(probe.virtualDisplay != nil)
+            Button("Remove virtual display") { Task { await probe.removeDisplay() } }.disabled(probe.virtualDisplay == nil)
             Button("Test local capture") { Task { await probe.start() } }
             Button("Stop capture") { Task { await probe.stop() } }
             Divider()
