@@ -8,6 +8,32 @@ import VideoToolbox
 final class Probe: NSObject, ObservableObject, SCStreamOutput {
     @Published var status = "Idle"
     @Published var devices = [String]()
+    @Published var selected: String?
+    @Published var connectionStatus = "Not connected"
+    private var endpoints: [String: NWEndpoint] = [:]
+    private var connection: NWConnection?
+    func connect() {
+        guard let selected = selected, let endpoint = endpoints[selected] else { return }
+        disconnect()
+        let c = NWConnection(to: endpoint, using: .tcp)
+        connection = c
+        connectionStatus = "Connecting…"
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self = self, let c = c, self.connection === c else { return }
+            switch state {
+            case .ready: self.connectionStatus = "Cast port reachable (streaming not implemented)"
+            case .failed(let error): self.connectionStatus = error.localizedDescription
+            case .waiting(let error): self.connectionStatus = error.localizedDescription
+            default: break
+            }
+        }
+        c.start(queue: .main)
+    }
+    func disconnect() {
+        connection?.cancel()
+        connection = nil
+        connectionStatus = "Not connected"
+    }
     private var browser: NWBrowser?
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
@@ -20,7 +46,13 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
                 if case let .service(name, _, _, _) = result.endpoint { return name }
                 return nil
             }.sorted()
-            DispatchQueue.main.async { self?.devices = names }
+            DispatchQueue.main.async {
+                self?.devices = names
+                self?.endpoints = Dictionary(results.compactMap { result -> (String, NWEndpoint)? in
+                    if case let .service(name, _, _, _) = result.endpoint { return (name, result.endpoint) }
+                    return nil
+                }, uniquingKeysWith: { first, _ in first })
+            }
         }
         b.start(queue: .main)
         browser = b
@@ -100,7 +132,14 @@ final class Probe: NSObject, ObservableObject, SCStreamOutput {
             Text("MacCast — diagnostic build")
             Text(probe.status)
             Button("Discover Chromecast devices") { probe.discover() }
-            ForEach(probe.devices, id: \.self) { Text($0) }
+            ForEach(probe.devices, id: \.self) { device in
+                Button { probe.disconnect(); probe.selected = device } label: {
+                    Label(device, systemImage: probe.selected == device ? "checkmark.circle.fill" : "display")
+                }
+            }
+            Button("Connect (diagnostic)") { probe.connect() }.disabled(probe.selected == nil)
+            Button("Disconnect") { probe.disconnect() }
+            Text(probe.connectionStatus)
             Button("Test local capture") { Task { await probe.start() } }
             Button("Stop capture") { Task { await probe.stop() } }
             Divider()

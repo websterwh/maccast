@@ -3,6 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>MacCast</string>
 <key>CFBundleIdentifier</key><string>com.websterwh.maccast</string>
+<key>CFBundleIconFile</key><string>MacCast.icns</string>
 <key>CFBundleName</key><string>MacCast</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>

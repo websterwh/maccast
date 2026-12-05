@@ -7,12 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and package
         run: |
-          mkdir -p dist/MacCast.app/Contents/MacOS
-          swiftc -parse-as-library -target arm64-apple-macos14.0 Sources/MacCast.swift -o dist/MacCast.app/Contents/MacOS/MacCast
-          cp Info.plist dist/MacCast.app/Contents/Info.plist
-          plutil -lint dist/MacCast.app/Contents/Info.plist
-          codesign --force --sign - dist/MacCast.app
-          codesign --verify --strict dist/MacCast.app
+          bash Scripts/build.sh
           ditto -c -k --keepParent dist/MacCast.app dist/MacCast.zip
       - uses: actions/upload-artifact@v4
         with:
